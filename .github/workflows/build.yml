@@ -1,0 +1,111 @@
+name: Build Chronicle 1800 for Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - 'Chronicle1800_Source.zip'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Extract source, test and build executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $Archive = Join-Path $env:GITHUB_WORKSPACE 'Chronicle1800_Source.zip'
+          $SourceRoot = Join-Path $env:RUNNER_TEMP 'chronicle1800-extracted'
+          $Project = Join-Path $SourceRoot 'Chronicle1800'
+          $ArtifactRoot = Join-Path $env:RUNNER_TEMP 'chronicle1800-artifact'
+
+          try {
+            if (-not (Test-Path -LiteralPath $Archive)) {
+              throw 'Chronicle1800_Source.zip was not found in the repository root.'
+            }
+
+            New-Item -ItemType Directory -Force -Path $SourceRoot | Out-Null
+            New-Item -ItemType Directory -Force -Path $ArtifactRoot | Out-Null
+            Expand-Archive -LiteralPath $Archive -DestinationPath $SourceRoot -Force
+
+            if (-not (Test-Path -LiteralPath (Join-Path $Project 'main.py'))) {
+              throw 'Archive layout is invalid. Expected Chronicle1800/main.py inside the ZIP.'
+            }
+
+            Set-Location $Project
+            python -m pip install --upgrade pip
+            if ($LASTEXITCODE -ne 0) { throw 'pip upgrade failed.' }
+            python -m pip install -r requirements.txt pyinstaller==6.11.1
+            if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed.' }
+
+            python -m compileall -q game main.py tools tests
+            if ($LASTEXITCODE -ne 0) { throw 'Python syntax check failed.' }
+            python -m unittest discover -s tests -v
+            if ($LASTEXITCODE -ne 0) { throw 'Unit tests failed.' }
+
+            # The historical border layer is downloaded during the build so the
+            # source archive stays compact and the resulting EXE contains the map.
+            python tools/fetch_historical_map.py
+            if ($LASTEXITCODE -ne 0) { throw 'Historical map download failed.' }
+
+            python -m PyInstaller --noconfirm --clean --onefile --windowed `
+              --name Chronicle1800 `
+              --collect-all pygame `
+              --collect-all numpy `
+              --add-data 'game/assets/world_1800.geojson;game/assets' `
+              --add-data 'game/assets/land_mask.json;game/assets' `
+              main.py
+            if ($LASTEXITCODE -ne 0) { throw 'PyInstaller build failed.' }
+
+            $Exe = Join-Path $Project 'dist\Chronicle1800.exe'
+            if (-not (Test-Path -LiteralPath $Exe)) {
+              throw 'PyInstaller did not produce dist/Chronicle1800.exe.'
+            }
+
+            Copy-Item -LiteralPath $Exe -Destination (Join-Path $ArtifactRoot 'Chronicle1800.exe') -Force
+            Copy-Item -LiteralPath (Join-Path $Project 'README_RU.md') -Destination $ArtifactRoot -Force
+            Copy-Item -LiteralPath (Join-Path $Project 'LICENSE') -Destination $ArtifactRoot -Force
+            Set-Content -Path (Join-Path $ArtifactRoot 'Build-Info.txt') -Value @(
+              'Chronicle 1800 Windows x64 build'
+              "Commit: $env:GITHUB_SHA"
+              "Run: $env:GITHUB_RUN_NUMBER"
+              'Architecture: x86_64'
+            )
+          }
+          finally {
+            # Always remove the extracted source tree, both on success and failure.
+            if (Test-Path -LiteralPath $SourceRoot) {
+              Remove-Item -LiteralPath $SourceRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            # The ZIP itself is only a disposable runner copy; the repository copy remains untouched.
+            if (Test-Path -LiteralPath $Archive) {
+              Remove-Item -LiteralPath $Archive -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: Chronicle1800-Windows
+          path: |
+            ${{ runner.temp }}\chronicle1800-artifact\Chronicle1800.exe
+            ${{ runner.temp }}\chronicle1800-artifact\README_RU.md
+            ${{ runner.temp }}\chronicle1800-artifact\LICENSE
+            ${{ runner.temp }}\chronicle1800-artifact\Build-Info.txt
+          if-no-files-found: error
+          retention-days: 30
