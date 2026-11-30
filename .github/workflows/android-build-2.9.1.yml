@@ -1,0 +1,384 @@
+name: Diplomka Android ARM64 build and repository cleanup
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'Diplomka_Android_Source.zip'
+      - '.github/workflows/android-build-2.9.1.yml'
+
+concurrency:
+  group: diplomka-android-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Android ARM64 APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        id: checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: 12266719
+          packages: platform-tools
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager \
+            'platforms;android-35' \
+            'build-tools;35.0.0' \
+            'ndk;30.0.16248370' \
+            'cmake;3.22.1'
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Extract Android source archive safely
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="$GITHUB_WORKSPACE/Diplomka_Android_Source.zip"
+          test -s "$ARCHIVE" || { echo '::error::Missing Diplomka_Android_Source.zip in repository root'; exit 1; }
+          if unzip -Z1 "$ARCHIVE" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+            echo '::error::Unsafe path detected in source archive'; exit 1
+          fi
+          DEST="$RUNNER_TEMP/diplomka-android-source"
+          mkdir -p "$DEST"
+          unzip -q "$ARCHIVE" -d "$DEST"
+          SRC_DIR="$DEST"
+          if [ ! -f "$SRC_DIR/settings.gradle" ]; then
+            SRC_DIR="$(find "$DEST" -mindepth 2 -maxdepth 4 -name settings.gradle -print -quit | xargs -r dirname)"
+          fi
+          test -n "$SRC_DIR"
+          test -f "$SRC_DIR/app/src/main/cpp/CMakeLists.txt"
+          test -d "$SRC_DIR/shared/vesc"
+          test ! -d "$SRC_DIR/raspberry_pi" || { echo '::error::Android archive must not contain Raspberry Pi sources'; exit 1; }
+          echo "src_dir=$SRC_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Download and verify MobileNet-SSD model assets
+        shell: bash
+        env:
+          SRC_DIR: ${{ steps.source.outputs.src_dir }}
+        run: |
+          set -euo pipefail
+          MODEL_DIR="$SRC_DIR/app/src/main/assets/dnn"
+          mkdir -p "$MODEL_DIR"
+          curl --fail --location --retry 4 \
+            'https://raw.githubusercontent.com/khlaifiabilel/real-time-object-detector/master/MobileNetSSD_deploy.prototxt.txt' \
+            -o "$MODEL_DIR/MobileNetSSD_deploy.prototxt.txt"
+          curl --fail --location --retry 4 \
+            'https://huggingface.co/spaces/yst990102/object-detection/resolve/main/ssd_files/MobileNetSSD_deploy.caffemodel?download=true' \
+            -o "$MODEL_DIR/MobileNetSSD_deploy.caffemodel"
+          echo 'e781559c4f5beaec2a486ccd952af5b6fa408e9498761bf5f4fb80b4e9f0d25e  '"$MODEL_DIR/MobileNetSSD_deploy.prototxt.txt" > "$RUNNER_TEMP/model-proto.sha256"
+          echo '761c86fbae3d8361dd454f7c740a964f62975ed32f4324b8b85994edec30f6af  '"$MODEL_DIR/MobileNetSSD_deploy.caffemodel" > "$RUNNER_TEMP/model-weights.sha256"
+          sha256sum --check "$RUNNER_TEMP/model-proto.sha256"
+          sha256sum --check "$RUNNER_TEMP/model-weights.sha256"
+          test -s "$MODEL_DIR/MobileNetSSD_deploy.prototxt.txt"
+          test "$(stat -c%s "$MODEL_DIR/MobileNetSSD_deploy.caffemodel")" -gt 20000000
+
+      - name: Set up Python for OpenCV model smoke test
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Smoke-test MobileNet-SSD model import and inference
+        shell: bash
+        env:
+          SRC_DIR: ${{ steps.source.outputs.src_dir }}
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --quiet 'numpy<2' 'opencv-python-headless==4.10.0.84'
+          python - <<'PY'
+          import cv2, numpy as np, os
+          root = os.environ["SRC_DIR"] + "/app/src/main/assets/dnn"
+          net = cv2.dnn.readNetFromCaffe(root + "/MobileNetSSD_deploy.prototxt.txt",
+                                         root + "/MobileNetSSD_deploy.caffemodel")
+          blob = cv2.dnn.blobFromImage(np.zeros((300, 300, 3), dtype=np.uint8), 0.007843,
+                                       (300, 300), (127.5, 127.5, 127.5), swapRB=False, crop=False)
+          net.setInput(blob)
+          output = net.forward()
+          assert output.size >= 7 and output.size % 7 == 0, output.shape
+          print("MobileNet-SSD import and forward passed:", output.shape)
+          PY
+
+      - name: Audit UI fixes and platform boundaries
+        shell: bash
+        env:
+          SRC_DIR: ${{ steps.source.outputs.src_dir }}
+        run: |
+          set -euo pipefail
+          check_grep() {
+            local description="$1" pattern="$2" file="$3"
+            if grep -Fq -- "$pattern" "$file"; then
+              echo "PASS: $description"
+            else
+              echo "::error::FAIL: $description (pattern '$pattern' not found in $file)"
+              return 1
+            fi
+          }
+          check_file() {
+            local description="$1" file="$2"
+            if test -f "$file"; then echo "PASS: $description"
+            else echo "::error::FAIL: $description (missing $file)"; return 1; fi
+          }
+          check_absent_regex() {
+            local description="$1" pattern="$2" directory="$3"
+            if grep -RIn --include='*.cpp' --include='*.h' -E "$pattern" "$directory"; then
+              echo "::error::FAIL: $description"
+              return 1
+            else
+              echo "PASS: $description"
+            fi
+          }
+          MAIN="$SRC_DIR/app/src/main/cpp/main.cpp"
+          PI_VISION="$SRC_DIR/app/src/main/cpp/pi_vision_engine.cpp"
+          BRIDGE="$SRC_DIR/app/src/main/java/com/diplomka/app/RemoteCameraBridge.java"
+          AGENT="$SRC_DIR/app/src/main/assets/diplomka_remote_camera_agent.py"
+          STREAM="$SRC_DIR/shared/network/remote_camera_stream.cpp"
+          CLIENT="$SRC_DIR/shared/network/robot_control_client.cpp"
+          GRADLE="$SRC_DIR/app/build.gradle"
+
+          check_grep "fullscreen camera state" 'bool fullscreenCamera = false;' "$MAIN"
+          check_grep "fullscreen camera screen" 'drawFullscreenCameraScreen' "$MAIN"
+          check_grep "journal screen" 'drawJournalScreen' "$MAIN"
+          check_grep "journal snapshot" 'appLogSnapshot()' "$MAIN"
+          check_grep "ImGui label alignment API" 'nullptr, 0.0f' "$MAIN"
+          check_grep "Android version code" 'versionCode 26' "$GRADLE"
+          check_grep "Android version name" "versionName '2.9.1-compact-links'" "$GRADLE"
+          check_file "SSH bridge source" "$BRIDGE"
+          check_grep "JSch dependency" 'com.github.mwiede:jsch:2.28.8' "$GRADLE"
+          check_grep "SSH local port forwarding" 'setPortForwardingL' "$BRIDGE"
+          check_grep "SSH host-key repository" 'setHostKeyRepository' "$BRIDGE"
+          check_grep "round remote-camera button" 'roundIconButton("remote_camera"' "$MAIN"
+          check_grep "round robot-control button" 'roundIconButton("robot_control"' "$MAIN"
+          check_grep "local camera resume after disconnect" 'resumeLocalCameraRequested.store(true)' "$MAIN"
+          check_grep "remote camera OpenCV exception handling" 'catch (const cv::Exception& e)' "$STREAM"
+          check_grep "native UI exception handling" 'catch (const std::exception& e)' "$MAIN"
+          check_grep "round button circle drawing" 'draw->AddCircleFilled(center, radius, fill, 32)' "$MAIN"
+          check_grep "strict SSH host-key checking" 'StrictHostKeyChecking' "$BRIDGE"
+          check_file "remote camera stream source" "$STREAM"
+          check_file "remote camera agent" "$AGENT"
+          check_grep "remote camera loopback bind" '127.0.0.1' "$AGENT"
+          check_grep "constant-time pairing-token comparison" 'compare_digest' "$AGENT"
+          check_file "Windows remote-camera setup" "$SRC_DIR/docs/REMOTE_CAMERA_WINDOWS_SETUP.ps1"
+          check_file "SSH/Wi-Fi setup guide" "$SRC_DIR/docs/REMOTE_CAMERA_SSH_WIFI_2.8.8.md"
+          check_grep "Bluetooth connection permission" 'BLUETOOTH_CONNECT' "$SRC_DIR/app/src/main/AndroidManifest.xml"
+          check_file "VESC protocol source" "$SRC_DIR/shared/vesc/vesc_protocol.cpp"
+          check_file "robot-control protocol source" "$SRC_DIR/shared/network/robot_control_protocol.cpp"
+          check_file "robot-control client source" "$CLIENT"
+          check_grep "robot-control panel implementation" 'void drawRobotControlPanel(AppState& state)' "$MAIN"
+          check_grep "robot-control panel title" 'Машинка · Wi-Fi управление' "$MAIN"
+          check_grep "robot acknowledgement freshness" 'hasRecentAcknowledgement' "$MAIN"
+          check_grep "robot acknowledgement decoder" 'decodeAcknowledgement' "$CLIENT"
+          check_grep "NDK-compatible JNI AttachCurrentThread" 'AttachCurrentThread(&env, nullptr)' "$SRC_DIR/app/src/main/cpp/vesc_android_transport.cpp"
+          if grep -Fq 'AttachCurrentThread(reinterpret_cast<void**>(&env)' "$SRC_DIR/app/src/main/cpp/vesc_android_transport.cpp"; then
+            echo '::error::FAIL: obsolete JNI void** cast found'; exit 1
+          else echo 'PASS: obsolete JNI cast absent'; fi
+          check_file "ground-surface filter" "$SRC_DIR/shared/vision/ground_surface_filter.hpp"
+          check_grep "ground-motion suppression" 'suppressGroundMotion' "$PI_VISION"
+          check_grep "stable-person evidence" 'isStablePersonEvidence' "$PI_VISION"
+          check_grep "semantic object detection" 'detectSemanticObjects' "$PI_VISION"
+          check_grep "semantic object tracking" 'updateSemanticTracks' "$PI_VISION"
+          check_grep "stable object evidence" 'isStableObjectEvidence' "$PI_VISION"
+          check_grep "immediate object evidence" 'isImmediateObjectEvidence' "$PI_VISION"
+          check_grep "direct-path blockage" 'directPathBlocked' "$PI_VISION"
+          check_grep "semantic confidence gate" 'isConfirmedSemanticObject(confidence)' "$PI_VISION"
+          check_grep "geometric path clipping" 'cv::clipLine' "$PI_VISION"
+          check_grep "forward road corridor" 'forwardRoadCorridor' "$PI_VISION"
+          check_grep "forward corridor overlap" 'overlapsForwardRoadCorridor' "$PI_VISION"
+          check_grep "motion tracking candidates" 'trackingCandidates' "$PI_VISION"
+          check_grep "MobileNet SSD model reference" 'MobileNetSSD_deploy.caffemodel' "$SRC_DIR/app/src/main/cpp/vision_engine.cpp"
+          check_grep "STOP output from blocked direct path" 'out.stopSignal = directPathBlocked' "$PI_VISION"
+          if grep -Eq 'detectVehicleCandidates|cachedVehicles_' "$PI_VISION"; then
+            echo '::error::FAIL: contour-only object detector must not feed semantic detections'; exit 1
+          else echo 'PASS: contour-only detector is not wired to semantic detections'; fi
+          check_grep "runtime display version" 'CLASSICAL VISION · 2.9.1' "$MAIN"
+          check_grep "stable person frame matching" 'stablePersonHits_ = samePerson' "$PI_VISION"
+          check_grep "camera preview rotation note" 'drawCameraPreview rotates them 90 degrees clockwise' "$PI_VISION"
+          check_file "ground-surface filter tests" "$SRC_DIR/tests/ground_surface_filter_test.cpp"
+          check_file "VESC protocol tests" "$SRC_DIR/tests/vesc_protocol_test.cpp"
+          check_absent_regex "obsolete native APIs/macros absent" 'IM_PI|ALooper_pollAll' "$SRC_DIR/app/src/main/cpp"
+
+      - name: Test SSH remote camera agent authentication and JPEG endpoint
+        shell: bash
+        env:
+          SRC_DIR: ${{ steps.source.outputs.src_dir }}
+        run: |
+          set -euo pipefail
+          python -m py_compile "$SRC_DIR/app/src/main/assets/diplomka_remote_camera_agent.py"
+          python "$SRC_DIR/tests/remote_camera_agent_test.py"
+
+      - name: Run heading filter tests
+        shell: bash
+        env:
+          SRC_DIR: ${{ steps.source.outputs.src_dir }}
+        run: |
+          set -euo pipefail
+          c++ -std=c++20 -Wall -Wextra -Werror \
+            "$SRC_DIR/tests/heading_filter_test.cpp" \
+            -o "$RUNNER_TEMP/diplomka-heading-test"
+          "$RUNNER_TEMP/diplomka-heading-test"
+
+      - name: Run application session logger tests
+        shell: bash
+        env:
+          SRC_DIR: ${{ steps.source.outputs.src_dir }}
+        run: |
+          set -euo pipefail
+          c++ -std=c++20 -Wall -Wextra -Werror \
+            -I"$SRC_DIR/tests/stubs" -I"$SRC_DIR/app/src/main/cpp" \
+            "$SRC_DIR/app/src/main/cpp/session_logger.cpp" \
+            "$SRC_DIR/tests/session_logger_test.cpp" \
+            -o "$RUNNER_TEMP/diplomka-session-log-test"
+          "$RUNNER_TEMP/diplomka-session-log-test"
+
+      - name: Run authenticated Wi-Fi robot pairing protocol tests
+        shell: bash
+        env:
+          SRC_DIR: ${{ steps.source.outputs.src_dir }}
+        run: |
+          set -euo pipefail
+          c++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -I"$SRC_DIR/shared/network" \
+            "$SRC_DIR/shared/network/robot_control_protocol.cpp" \
+            "$SRC_DIR/shared/network/robot_control_client.cpp" \
+            "$SRC_DIR/tests/robot_control_protocol_test.cpp" \
+            -o "$RUNNER_TEMP/diplomka-robot-control-test"
+          "$RUNNER_TEMP/diplomka-robot-control-test"
+
+      - name: Run shared VESC protocol tests
+        shell: bash
+        env:
+          SRC_DIR: ${{ steps.source.outputs.src_dir }}
+        run: |
+          set -euo pipefail
+          c++ -std=c++20 -Wall -Wextra -Werror -I"$SRC_DIR/shared/vesc" \
+            "$SRC_DIR/shared/vesc/vesc_protocol.cpp" \
+            "$SRC_DIR/tests/vesc_protocol_test.cpp" \
+            -o "$RUNNER_TEMP/diplomka-vesc-test"
+          "$RUNNER_TEMP/diplomka-vesc-test"
+
+      - name: Run ground surface false-positive regression tests
+        shell: bash
+        env:
+          SRC_DIR: ${{ steps.source.outputs.src_dir }}
+        run: |
+          set -euo pipefail
+          c++ -std=c++20 -Wall -Wextra -Werror -I"$SRC_DIR/shared/vision" \
+            "$SRC_DIR/tests/ground_surface_filter_test.cpp" \
+            -o "$RUNNER_TEMP/diplomka-ground-surface-test"
+          "$RUNNER_TEMP/diplomka-ground-surface-test"
+
+      - name: Run semantic object gate tests
+        shell: bash
+        env:
+          SRC_DIR: ${{ steps.source.outputs.src_dir }}
+        run: |
+          set -euo pipefail
+          c++ -std=c++20 -Wall -Wextra -Werror -I"$SRC_DIR/shared/vision" \
+            "$SRC_DIR/tests/ground_surface_filter_test.cpp" \
+            -o "$RUNNER_TEMP/diplomka-semantic-gates-test"
+          "$RUNNER_TEMP/diplomka-semantic-gates-test"
+
+      - name: Download and verify OpenCV Android SDK
+        id: opencv
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEP="$RUNNER_TEMP/diplomka-deps/opencv"
+          mkdir -p "$DEP"
+          curl --fail --location --retry 4 \
+            'https://github.com/opencv/opencv/releases/download/4.10.0/opencv-4.10.0-android-sdk.zip' \
+            -o "$RUNNER_TEMP/opencv-android.zip"
+          echo '464d55abe64b53af3aeb73197cf4620535abd909916d06e6a8b7c32712013966  opencv-android.zip' > "$RUNNER_TEMP/opencv.sha256"
+          (cd "$RUNNER_TEMP" && sha256sum --check opencv.sha256)
+          unzip -q "$RUNNER_TEMP/opencv-android.zip" -d "$DEP"
+          CONFIG="$(find "$DEP" -type f -path '*/sdk/native/jni/abi-arm64-v8a/OpenCVConfig.cmake' -print -quit)"
+          test -n "$CONFIG" || { echo '::error::ARM64 OpenCVConfig.cmake missing'; exit 1; }
+          OPENCV_CMAKE_DIR="$(dirname "$CONFIG")"
+          OPENCV_NATIVE_DIR="$(dirname "$(dirname "$OPENCV_CMAKE_DIR")")"
+          STATIC_DIR="$OPENCV_NATIVE_DIR/staticlibs/arm64-v8a"
+          for lib in core imgproc imgcodecs objdetect video features2d calib3d dnn; do
+            test -s "$STATIC_DIR/libopencv_${lib}.a" || { echo "::error::Missing OpenCV ${lib} ARM64 library"; exit 1; }
+          done
+          echo "opencv_dir=$OPENCV_CMAKE_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Build release APK
+        shell: bash
+        env:
+          SRC_DIR: ${{ steps.source.outputs.src_dir }}
+          OPENCV_DIR: ${{ steps.opencv.outputs.opencv_dir }}
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --stacktrace -p "$SRC_DIR" \
+            -PopencvDir="$OPENCV_DIR" :app:assembleRelease
+          OUTPUT="$RUNNER_TEMP/diplomka-output"
+          mkdir -p "$OUTPUT"
+          APK="$SRC_DIR/app/build/outputs/apk/release/app-release.apk"
+          test -s "$APK" || { find "$SRC_DIR/app/build/outputs" -type f -print; exit 1; }
+          cp "$APK" "$OUTPUT/Diplomka-Android-2.9.1-arm64-v8a.apk"
+          sha256sum "$OUTPUT/Diplomka-Android-2.9.1-arm64-v8a.apk"
+
+      - name: Publish APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Diplomka-Android-2.9.1-ARM64
+          path: ${{ runner.temp }}/diplomka-output/Diplomka-Android-2.9.1-arm64-v8a.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  cleanup:
+    name: Clear repository except workflow directory
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout branch for cleanup
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.ref_name }}
+      - name: Delete everything except .github/workflows
+        shell: bash
+        env:
+          TARGET_BRANCH: ${{ github.ref_name }}
+          TARGET_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET_REF" != refs/heads/* ]]; then
+            echo '::warning::Cleanup push is skipped for non-branch refs.'
+            exit 0
+          fi
+          find . -mindepth 1 -maxdepth 1 ! -name '.git' ! -name '.github' -exec rm -rf -- {} +
+          mkdir -p .github/workflows
+          find .github -mindepth 1 -maxdepth 1 ! -name 'workflows' -exec rm -rf -- {} +
+          git add --all
+          if git diff --cached --quiet; then
+            echo 'Repository already contains only .github/workflows.'
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'chore: clean repository after Android build [skip ci]'
+          git push origin "HEAD:refs/heads/${TARGET_BRANCH}"
