@@ -1,0 +1,46 @@
+name: Build Chronicle 1800 C++ for Windows
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'Chronicle1800_CPP_Source.zip'
+      - '.github/workflows/build.yml'
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Extract project archive
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:GITHUB_WORKSPACE 'Chronicle1800_CPP_Source.zip'
+          if (!(Test-Path $archive)) { throw 'Chronicle1800_CPP_Source.zip missing from repository root.' }
+          $src = Join-Path $env:RUNNER_TEMP 'Chronicle1800_CPP'
+          if (Test-Path $src) { Remove-Item $src -Recurse -Force }
+          Expand-Archive -Path $archive -DestinationPath $src -Force
+      - name: Configure CMake
+        shell: pwsh
+        run: cmake -S "$env:RUNNER_TEMP\Chronicle1800_CPP" -B "$env:RUNNER_TEMP\Chronicle1800_CPP\build" -DCMAKE_BUILD_TYPE=Release
+      - name: Build Windows executable
+        shell: pwsh
+        run: cmake --build "$env:RUNNER_TEMP\Chronicle1800_CPP\build" --config Release --parallel 2
+      - name: Collect executable
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem "$env:RUNNER_TEMP\Chronicle1800_CPP\build" -Filter Chronicle1800.exe -Recurse | Select-Object -First 1
+          if (!$exe) { throw 'Build did not produce Chronicle1800.exe' }
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\output" | Out-Null
+          Copy-Item $exe.FullName "$env:GITHUB_WORKSPACE\output\Chronicle1800.exe"
+      - name: Upload Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: Chronicle1800-Windows-Cpp
+          path: output/Chronicle1800.exe
+      - name: Cleanup temporary extracted sources (always)
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-Item "$env:RUNNER_TEMP\Chronicle1800_CPP" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "$env:GITHUB_WORKSPACE\output" -Recurse -Force -ErrorAction SilentlyContinue
