@@ -1,0 +1,123 @@
+name: Build Berdsk Transport Android APK
+
+on:
+  push:
+    paths:
+      - 'berdsk-transport-source.zip'
+      - '.github/workflows/build-berdsk-transport.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
+
+      - name: Install Android platform and build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.9'
+
+      - name: Extract project archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="$GITHUB_WORKSPACE/berdsk-transport-source.zip"
+          SRC_DIR="$RUNNER_TEMP/BerdskTransport"
+          if [[ ! -f "$ARCHIVE" ]]; then
+            echo "Не найден архив: $ARCHIVE" >&2
+            exit 1
+          fi
+          rm -rf "$SRC_DIR"
+          unzip -q "$ARCHIVE" -d "$RUNNER_TEMP"
+          if [[ ! -f "$SRC_DIR/settings.gradle.kts" || ! -f "$SRC_DIR/app/build.gradle.kts" ]]; then
+            echo "Архив не содержит ожидаемый проект BerdskTransport/" >&2
+            exit 1
+          fi
+          echo "BERDSK_SOURCE_DIR=$SRC_DIR" >> "$GITHUB_ENV"
+
+      - name: Build debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --stacktrace --build-cache \
+            -p "$BERDSK_SOURCE_DIR" \
+            :app:assembleDebug
+          mkdir -p "$RUNNER_TEMP/berdsk-transport-output"
+          cp "$BERDSK_SOURCE_DIR/app/build/outputs/apk/debug/app-debug.apk" \
+             "$RUNNER_TEMP/berdsk-transport-output/Расписание-транспорта-Бердск.apk"
+
+      - name: Upload installable APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Berdsk-Transport-Android-APK
+          path: ${{ runner.temp }}/berdsk-transport-output/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      # Keep the workflow discoverable for future runs. GitHub Actions only
+      # discovers workflow files in .github/workflows, not in .workflow.
+      - name: Clean GitHub repository after build (success or failure)
+        if: always()
+        shell: bash
+        env:
+          TARGET_BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          mkdir -p .workflow .github/workflows
+          touch .workflow/.gitkeep
+
+          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 \
+            ! -name '.git' \
+            ! -name '.workflow' \
+            ! -name '.github' \
+            -exec rm -rf -- {} +
+
+          find "$GITHUB_WORKSPACE/.github" -mindepth 1 -maxdepth 1 \
+            ! -name 'workflows' -exec rm -rf -- {} +
+
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Repository already clean; no cleanup commit is needed."
+          else
+            git commit -m "chore: clean temporary transport build sources [skip ci]"
+            git push origin "HEAD:${TARGET_BRANCH}"
+          fi
+
+      - name: Clean runner temporary files
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          rm -rf "$RUNNER_TEMP/BerdskTransport" "$RUNNER_TEMP/berdsk-transport-output"
+          echo "Runner temporary files removed."
