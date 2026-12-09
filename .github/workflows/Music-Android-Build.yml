@@ -1,0 +1,123 @@
+name: Music Android build
+
+on:
+  push:
+    branches:
+      - "**"
+    paths:
+      - "Music-source.zip"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: music-android-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build installable APK and clean repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: true
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Restore stable debug signing key
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: music-debug-signing-key-v1
+
+      - name: Set up Gradle 8.13
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "8.13"
+
+      - name: Extract and build Music
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="$GITHUB_WORKSPACE/Music-source.zip"
+          SRC_DIR="$RUNNER_TEMP/music-source"
+          OUTPUT_DIR="$RUNNER_TEMP/music-output"
+
+          if [[ ! -f "$ARCHIVE" ]]; then
+            echo "::error::Music-source.zip was not found in the repository root."
+            exit 1
+          fi
+
+          rm -rf "$SRC_DIR" "$OUTPUT_DIR"
+          mkdir -p "$SRC_DIR" "$OUTPUT_DIR"
+          unzip -q "$ARCHIVE" -d "$SRC_DIR"
+
+          if [[ ! -f "$SRC_DIR/settings.gradle.kts" || ! -d "$SRC_DIR/app" ]]; then
+            echo "::error::The archive does not contain the expected Gradle project at its root."
+            exit 1
+          fi
+
+          gradle --no-daemon --stacktrace --build-cache -p "$SRC_DIR" :app:assembleDebug
+
+          APK="$SRC_DIR/app/build/outputs/apk/debug/app-debug.apk"
+          if [[ ! -f "$APK" ]]; then
+            echo "::error::Gradle finished without producing app-debug.apk."
+            exit 1
+          fi
+          cp "$APK" "$OUTPUT_DIR/Music-1.0.apk"
+
+      - name: Upload APK artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Music-Android-APK
+          path: ${{ runner.temp }}/music-output/Music-1.0.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      # Always runs: remove every root item except .github and push the cleanup
+      # commit so the remote repository is clean, not just the temporary runner.
+      - name: Clean repository after success or failure
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+
+          # Keep GitHub workflow definitions and Git metadata; delete all uploaded
+          # source archives, extracted project files, and other root-level content.
+          find . -mindepth 1 -maxdepth 1 \
+            ! -name ".github" \
+            ! -name ".git" \
+            -exec rm -rf -- {} +
+
+          if [[ -d .git ]]; then
+            git add -A
+            if ! git diff --cached --quiet; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git commit -m "chore: clean temporary Music build files [skip ci]"
+              if [[ "${GITHUB_REF_TYPE:-branch}" == "branch" && -n "${GITHUB_REF_NAME:-}" ]]; then
+                git push origin "HEAD:${GITHUB_REF_NAME}"
+              else
+                echo "::error::Cleanup commit was created, but the workflow ref is not a branch; remote push was skipped."
+                exit 1
+              fi
+            fi
+          fi
