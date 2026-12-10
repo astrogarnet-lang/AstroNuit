@@ -1,0 +1,194 @@
+name: Build Berdsk Transport Android APK
+
+on:
+  push:
+    paths:
+      - '**/*.zip'
+      - '.workflow/*.zip'
+      - '.github/workflows/build-berdsk-transport.yml'
+      - '.github/workflows/build-berdsk-transport-fixed.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
+
+      - name: Install Android platform and build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Find and extract project archive
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          WORKSPACE="$GITHUB_WORKSPACE"
+          PERSIST_DIR="$WORKSPACE/.workflow"
+          EXTRACT_DIR="$RUNNER_TEMP/berdsk-transport-extract"
+          mkdir -p "$PERSIST_DIR"
+
+          # Prefer the persistent archive, then the previously documented root names.
+          ARCHIVE=""
+          CANDIDATES=(
+            "$PERSIST_DIR/berdsk-transport-source.zip"
+            "$PERSIST_DIR/berdsk-transport-source-fixed.zip"
+            "$WORKSPACE/berdsk-transport-source.zip"
+            "$WORKSPACE/berdsk-transport-source-fixed.zip"
+          )
+
+          for candidate in "${CANDIDATES[@]}"; do
+            if [[ -f "$candidate" ]]; then
+              ARCHIVE="$candidate"
+              break
+            fi
+          done
+
+          # Fallback: find a ZIP with both Gradle project markers, regardless of its filename.
+          if [[ -z "$ARCHIVE" ]]; then
+            while IFS= read -r -d '' candidate; do
+              if unzip -Z1 "$candidate" 2>/dev/null | grep -Eq '(^|/)settings\.gradle\.kts$' \
+                && unzip -Z1 "$candidate" 2>/dev/null | grep -Eq '(^|/)app/build\.gradle\.kts$'; then
+                ARCHIVE="$candidate"
+                break
+              fi
+            done < <(find "$WORKSPACE" -maxdepth 4 -type f -iname '*.zip' \
+              -not -path "$WORKSPACE/.git/*" -print0)
+          fi
+
+          if [[ -z "$ARCHIVE" ]]; then
+            echo "Не найден ZIP-архив Android-проекта." >&2
+            echo "Загрузите его в корень репозитория или в .workflow/ (рекомендуется .workflow/berdsk-transport-source.zip)." >&2
+            exit 1
+          fi
+
+          # Keep the source archive in .workflow so a cleanup commit does not delete it.
+          PERSISTED_ARCHIVE="$PERSIST_DIR/berdsk-transport-source.zip"
+          if [[ "$ARCHIVE" != "$PERSISTED_ARCHIVE" ]]; then
+            cp -f -- "$ARCHIVE" "$PERSISTED_ARCHIVE"
+          fi
+          echo "Используется архив: $ARCHIVE"
+
+          rm -rf "$EXTRACT_DIR"
+          mkdir -p "$EXTRACT_DIR"
+          unzip -q "$PERSISTED_ARCHIVE" -d "$EXTRACT_DIR"
+
+          SRC_DIR=""
+          while IFS= read -r settings_file; do
+            candidate_root="$(dirname "$settings_file")"
+            if [[ -f "$candidate_root/app/build.gradle.kts" ]]; then
+              SRC_DIR="$candidate_root"
+              break
+            fi
+          done < <(find "$EXTRACT_DIR" -maxdepth 6 -type f -name 'settings.gradle.kts' -print)
+
+          if [[ -z "$SRC_DIR" ]]; then
+            echo "В ZIP не найдена корневая папка проекта с settings.gradle.kts и app/build.gradle.kts." >&2
+            echo "Содержимое архива:" >&2
+            unzip -Z1 "$PERSISTED_ARCHIVE" | head -80 >&2
+            exit 1
+          fi
+
+          echo "Найден Android-проект: $SRC_DIR"
+          echo "BERDSK_SOURCE_DIR=$SRC_DIR" >> "$GITHUB_ENV"
+
+      - name: Build debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --stacktrace --build-cache \
+            -p "$BERDSK_SOURCE_DIR" \
+            :app:assembleDebug
+
+          APK="$BERDSK_SOURCE_DIR/app/build/outputs/apk/debug/app-debug.apk"
+          if [[ ! -s "$APK" ]]; then
+            echo "Gradle завершился без APK: $APK" >&2
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/berdsk-transport-output"
+          cp "$APK" "$RUNNER_TEMP/berdsk-transport-output/Расписание-транспорта-Бердск.apk"
+
+      - name: Upload installable APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Berdsk-Transport-Android-APK
+          path: ${{ runner.temp }}/berdsk-transport-output/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      # The .workflow folder retains the source ZIP between runs.
+      # GitHub requires workflow definitions to remain in .github/workflows.
+      - name: Clean repository after build (success or failure)
+        if: always()
+        shell: bash
+        env:
+          TARGET_BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          mkdir -p .workflow .github/workflows
+          touch .workflow/.gitkeep
+
+          # Remove everything from the repository root except Git metadata,
+          # the persistent source archive folder, and the workflow definitions.
+          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 \
+            ! -name '.git' \
+            ! -name '.workflow' \
+            ! -name '.github' \
+            -exec rm -rf -- {} +
+
+          # Preserve only GitHub Actions workflow files inside .github.
+          find "$GITHUB_WORKSPACE/.github" -mindepth 1 -maxdepth 1 \
+            ! -name 'workflows' -exec rm -rf -- {} +
+          find "$GITHUB_WORKSPACE/.github/workflows" -mindepth 1 -maxdepth 1 \
+            ! -type f -exec rm -rf -- {} +
+
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Repository already clean; no cleanup commit is needed."
+          else
+            git commit -m "chore: clean temporary build files [skip ci]"
+            git push origin "HEAD:${TARGET_BRANCH}"
+          fi
+
+      - name: Clean runner temporary files
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          rm -rf "$RUNNER_TEMP/berdsk-transport-extract" \
+                 "$RUNNER_TEMP/berdsk-transport-output"
+          echo "Runner temporary files removed."
