@@ -1,0 +1,247 @@
+name: Music Android build
+
+on:
+  push:
+    branches:
+      - "**"
+    paths:
+      - "Music-source.zip"
+      - ".github/workflows/Music-Android-Build.yml"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: music-android-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build APK and clean repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: true
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK 36
+        uses: android-actions/setup-android@v4
+        with:
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
+          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
+
+      - name: Cache debug signing key
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: music-debug-signing-key-v1
+
+      - name: Set up Gradle 8.14.4
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "8.14.4"
+
+      - name: Validate, extract and build Music
+        id: build_music
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          ARCHIVE="$GITHUB_WORKSPACE/Music-source.zip"
+          SRC_DIR="$RUNNER_TEMP/music-source"
+          OUTPUT_DIR="$RUNNER_TEMP/music-output"
+          LOG="$RUNNER_TEMP/Music-Gradle-Build.log"
+
+          mkdir -p "$OUTPUT_DIR"
+          : > "$LOG"
+          # Keep all validation/build output in a downloadable log, including failures.
+          exec > >(tee -a "$LOG") 2>&1
+
+          echo "=== Music Android build diagnostics ==="
+          date -u '+UTC: %Y-%m-%dT%H:%M:%SZ'
+          java -version
+          gradle --version
+
+          if [[ ! -s "$ARCHIVE" ]]; then
+            echo "::error::Music-source.zip is missing or empty in the repository root."
+            exit 1
+          fi
+
+          rm -rf "$SRC_DIR"
+          mkdir -p "$SRC_DIR"
+
+          python3 - "$ARCHIVE" <<'PY'
+          import sys, zipfile, pathlib
+          archive = pathlib.Path(sys.argv[1])
+          required = {
+              "settings.gradle.kts",
+              "build.gradle.kts",
+              "app/build.gradle.kts",
+              "app/src/main/AndroidManifest.xml",
+              "app/src/main/res/values/styles.xml",
+              "app/src/main/res/values-night/styles.xml",
+              "app/src/main/java/com/music/player/MainActivity.kt",
+              "app/src/main/java/com/music/player/MusicModels.kt",
+              "app/src/main/java/com/music/player/playback/MusicPlaybackService.kt",
+          }
+          try:
+              with zipfile.ZipFile(archive) as zf:
+                  names = [n for n in zf.namelist() if not n.endswith("/")]
+                  for name in names:
+                      path = pathlib.PurePosixPath(name)
+                      if path.is_absolute() or ".." in path.parts or "\\" in name:
+                          raise SystemExit(f"Unsafe path in source archive: {name}")
+                  missing = required.difference(names)
+                  if missing:
+                      raise SystemExit("Archive is missing required project files: " + ", ".join(sorted(missing)))
+                  bad = zf.testzip()
+                  if bad:
+                      raise SystemExit(f"Corrupt file in source archive: {bad}")
+                  app_gradle = zf.read("app/build.gradle.kts").decode("utf-8")
+                  main_activity = zf.read("app/src/main/java/com/music/player/MainActivity.kt").decode("utf-8")
+                  light_styles = zf.read("app/src/main/res/values/styles.xml").decode("utf-8")
+                  dark_styles = zf.read("app/src/main/res/values-night/styles.xml").decode("utf-8")
+                  import xml.etree.ElementTree as ET
+                  ET.fromstring(light_styles)
+                  ET.fromstring(dark_styles)
+                  if "Theme.Material.DayNight.NoActionBar" in light_styles + dark_styles:
+                      raise SystemExit("Unknown framework theme Theme.Material.DayNight.NoActionBar; use Material.Light.NoActionBar and Material.NoActionBar in night resources.")
+                  if "Theme.Material.Light.NoActionBar" not in light_styles:
+                      raise SystemExit("Light window theme is missing Theme.Material.Light.NoActionBar.")
+                  if "Theme.Material.NoActionBar" not in dark_styles:
+                      raise SystemExit("Night window theme is missing Theme.Material.NoActionBar.")
+                  expected_theme_fix = (
+                      "val darkForSystemBars = selectedTheme?.isDark ?: (themeId == 0)",
+                      "val dark = darkForSystemBars",
+                      "private fun MusicTheme(theme: MusicTheme?, forceDark: Boolean = false",
+                  )
+                  missing_theme_fix = [item for item in expected_theme_fix if item not in main_activity]
+                  if missing_theme_fix:
+                      raise SystemExit("System theme must be computed in composable scope and read from SideEffect: " + ", ".join(missing_theme_fix))
+                  models = zf.read("app/src/main/java/com/music/player/MusicModels.kt").decode("utf-8")
+                  if models.count("MusicTheme(") != 11:
+                      raise SystemExit("Expected exactly ten thematic presets plus the MusicTheme data class.")
+                  if "ThemeCatalog" not in models or "Новогодняя" not in models or "Космическая" not in models:
+                      raise SystemExit("Required themed presets are missing.")
+                  for index in range(1, 11):
+                      icon = f"app/src/main/res/mipmap-anydpi-v26/music_icon_{index:02d}.xml"
+                      fallback = f"app/src/main/res/mipmap-nodpi/music_icon_{index:02d}.png"
+                      if icon not in names or fallback not in names:
+                          raise SystemExit(f"Adaptive launcher icon or legacy fallback is missing: {index:02d}")
+                  if "О приложении" in main_activity:
+                      raise SystemExit("The About app section must be removed from Settings.")
+                  if "kotlinOptions" in app_gradle or 'jvmTarget = "17"' in app_gradle:
+                      raise SystemExit("Legacy Kotlin compilerOptions DSL detected; use kotlin { compilerOptions { ... } }.")
+                  if "compilerOptions" not in app_gradle:
+                      raise SystemExit("app/build.gradle.kts has no Kotlin compilerOptions configuration.")
+                  required_pins = (
+                      'compileSdk = 36',
+                      'androidx.compose:compose-bom:2025.08.01',
+                      'androidx.core:core-ktx:1.17.0',
+                      'androidx.activity:activity-compose:1.12.1',
+                  )
+                  missing_pins = [pin for pin in required_pins if pin not in app_gradle]
+                  if missing_pins:
+                      raise SystemExit("Incompatible or missing API 36 dependency pins: " + ", ".join(missing_pins))
+                  forbidden_pins = (
+                      'compose-bom:2026.12.00',
+                      'core-ktx:1.19.1',
+                      'activity-compose:1.13.0',
+                  )
+                  found_forbidden = [pin for pin in forbidden_pins if pin in app_gradle]
+                  if found_forbidden:
+                      raise SystemExit("Dependencies requiring newer Android tooling detected: " + ", ".join(found_forbidden))
+          except zipfile.BadZipFile as exc:
+              raise SystemExit(f"Invalid ZIP archive: {exc}")
+          print(f"Validated source archive: {len(names)} files")
+          PY
+
+          unzip -q "$ARCHIVE" -d "$SRC_DIR"
+          echo "=== Toolchain: AGP 8.11.1 / Gradle 8.14.4 / Android API 36 ==="
+          echo "=== Starting Gradle assembleDebug (stdin disabled for CI) ==="
+
+          # Redirect stdin to /dev/null: Gradle otherwise starts a client-input
+          # forwarding thread, which can fail in non-interactive CI runners.
+          gradle --no-daemon --console=plain --stacktrace --warning-mode all \
+            --build-cache -p "$SRC_DIR" :app:assembleDebug < /dev/null
+
+          APK="$SRC_DIR/app/build/outputs/apk/debug/app-debug.apk"
+          if [[ ! -s "$APK" ]]; then
+            echo "::error::Gradle finished without producing a non-empty app-debug.apk."
+            exit 1
+          fi
+
+          unzip -tq "$APK"
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          if [[ ! -x "$APKSIGNER" ]]; then
+            echo "::error::Android apksigner was not installed at $APKSIGNER"
+            exit 1
+          fi
+          "$APKSIGNER" verify --verbose "$APK"
+          cp "$APK" "$OUTPUT_DIR/Music-1.0.apk"
+          sha256sum "$OUTPUT_DIR/Music-1.0.apk" | tee "$OUTPUT_DIR/SHA256SUMS.txt"
+          echo "APK_CREATED=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Gradle diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Music-Gradle-Diagnostics
+          path: ${{ runner.temp }}/Music-Gradle-Build.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload installable APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Music-Android-APK
+          path: |
+            ${{ runner.temp }}/music-output/Music-1.0.apk
+            ${{ runner.temp }}/music-output/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Clean repository after success or failure
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$GITHUB_WORKSPACE"
+
+          if [[ ! -d .git ]]; then
+            echo "::warning::Git checkout is unavailable; remote repository cleanup cannot be committed."
+            exit 0
+          fi
+
+          find . -mindepth 1 -maxdepth 1 \
+            ! -name ".github" \
+            ! -name ".git" \
+            -exec rm -rf -- {} +
+
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Repository already contains no temporary root files."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: remove temporary Music build files [skip ci]"
+
+          if [[ "${GITHUB_REF_TYPE:-}" != "branch" || -z "${GITHUB_REF_NAME:-}" ]]; then
+            echo "::error::Cleanup commit was created locally, but this run is not on a branch; remote cleanup was not pushed."
+            exit 1
+          fi
+
+          git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
